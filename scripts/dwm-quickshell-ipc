@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+: "${1:?Usage: dwm-quickshell-ipc <action>}"
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/shell.qml
+if [ ! -f "$config" ]; then
+	config=${XDG_DATA_HOME:-$HOME/.local/share}/dwm-titus/config/quickshell/shell.qml
+fi
+
+exec quickshell ipc --path "$config" call "$@"
