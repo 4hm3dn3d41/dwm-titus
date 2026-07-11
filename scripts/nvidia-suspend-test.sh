@@ -3,9 +3,6 @@
 # Tests all factors required for reliable suspend/resume with NVIDIA GPUs on Linux.
 set -euo pipefail
 
-# Use real grep, not rg alias
-grep() { command grep "$@"; }
-
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'

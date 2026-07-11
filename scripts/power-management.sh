@@ -516,7 +516,7 @@ fi
 # 13. KERNEL CMDLINE POWER PARAMETERS
 # =============================================================================
 hdr "Kernel Command Line (power-relevant)"
-CMDLINE=$(strings /proc/cmdline 2>/dev/null || cat /proc/cmdline 2>/dev/null)
+CMDLINE=$(cat /proc/cmdline 2>/dev/null)
 info "Full cmdline: $CMDLINE"
 echo
 POWER_PARAMS=(mem_sleep_default nvme.noacpi pcie_aspm pcie_aspm.policy
@@ -728,14 +728,6 @@ if $APPLY_TLP; then
 		[PCIE_ASPM_ON_BAT]="powersupersave"     # TLP default: BIOS
 	)
 
-	# AC counterparts — match TLP defaults, set explicitly for clarity
-	declare -A TLP_WANTED_AC=(
-		[CPU_ENERGY_PERF_POLICY_ON_AC]="balance_performance" # = TLP default
-		[CPU_BOOST_ON_AC]="1"                                # = TLP default
-		[CPU_HWP_DYN_BOOST_ON_AC]="1"                        # = TLP default
-		[PCIE_ASPM_ON_AC]="default"                          # = TLP default
-	)
-
 	APPEND_BLOCK="\n# --- Added by power-management.sh $(date '+%Y-%m-%d %H:%M') ---"
 	CHANGES=0
 
@@ -764,9 +756,6 @@ if $APPLY_TLP; then
 
 	for key in "${!TLP_WANTED[@]}"; do
 		apply_tlp_key "$key" "${TLP_WANTED[$key]}"
-	done
-	for key in "${!TLP_WANTED_AC[@]}"; do
-		apply_tlp_key "$key" "${TLP_WANTED_AC[$key]}"
 	done
 
 	# Append any new keys at end of file
