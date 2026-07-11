@@ -50,10 +50,6 @@
 #include <X11/Xft/Xft.h>
 #include <X11/Xlib-xcb.h>
 #include <xcb/res.h>
-#ifdef __OpenBSD__
-#include <sys/sysctl.h>
-#include <kvm.h>
-#endif /* __OpenBSD */
 
 #include "drw.h"
 #include "util.h"
@@ -326,12 +322,7 @@ static void load_rules_toml(const char *user_path, const char *default_path);
 static void notify_bad_config(const char *filename, const char *reason);
 static int pathjoin(char *dst, size_t dstsz, const char *dir, const char *name);
 static void reload_config(void);
-static int runtime_config_fd(void);
-static void runtime_config_mark_reload_pending(void);
 static void runtime_config_poll_inotify(void);
-static void runtime_config_reload(void);
-static void runtime_config_reload_if_pending(void);
-static void runtime_config_setup(void);
 static void setup_inotify(void);
 static void *toml_alloc(size_t sz);
 
@@ -444,7 +435,6 @@ struct NumTags { char limitexceeded[LENGTH(tags) > 31 ? -1 : 1]; };
 /* monitor-specific tag management */
 static int monitorcount = 1;
 static unsigned int getmontagmask(int monnum);
-static int getmonitorforselectedtag(void);
 static void updatemonitorcount(void);
 static void initmonitortags(void);
 
@@ -1144,73 +1134,7 @@ void
 drawbar(Monitor *m)
 {
 	/* The Quickshell panel handles drawing; the dwm bar is unused. */
-	return;
-
-	int x, w, tw = 0;
-	int boxs = drw->fonts->h / 9;
-	int boxw = drw->fonts->h / 6 + 2;
-	unsigned int i, occ = 0, urg = 0;
-	Client *c;
-
-	if (!m->showbar)
-		return;
-
-	/* draw status first so it can be overdrawn by tags later */
-	if (m == selmon) { /* status is only drawn on selected monitor */
-		drw_setscheme(drw, scheme[SchemeNorm]);
-		tw = TEXTW(stext) - lrpad + 2; /* 2px right padding */
-		drw_text(drw, m->ww - tw, 0, tw, bh, 0, stext, 0);
-	}
-
-	// Start x at 0, but only draw layout symbol if it's not an empty string
-	x = 0;
-	if (m->ltsymbol[0] != '\0' && strcmp(m->ltsymbol, "") != 0) {
-		w = TEXTW(m->ltsymbol);
-		drw_setscheme(drw, scheme[SchemeNorm]);
-		x = drw_text(drw, x, 0, w, bh, lrpad / 2, m->ltsymbol, 0);
-	}
-
-	for (c = m->clients; c; c = c->next) {
-		occ |= c->tags == TAGMASK ? 0 : c->tags;
-		if (c->isurgent)
-			urg |= c->tags;
-	}
-
-	updatemonitorcount();
-	unsigned int montags = getmontagmask(m->num);
-
-	x = 0;
-	for (i = 0; i < LENGTH(tags); i++) {
-		/* Only draw tags that belong to this monitor */
-		if (!(montags & (1 << i)))
-			continue;
-		/* Do not draw vacant tags */
-		if(!(occ & 1 << i || m->tagset[m->seltags] & 1 << i))
-			continue;
-		w = TEXTW(tags[i]);
-		drw_setscheme(drw, scheme[m->tagset[m->seltags] & 1 << i ? SchemeSel : SchemeNorm]);
-		drw_text(drw, x, 0, w, bh, lrpad / 2, tags[i], urg & 1 << i);
-		x += w;
-	}
-
-	if ((w = m->ww - tw - x) > bh) {
-		if (m->sel) {
-			drw_setscheme(drw, scheme[m == selmon ? SchemeSel : SchemeNorm]);
-			#if SHOWWINICON
-			drw_text(drw, x, 0, w, bh, lrpad / 2 + (m->sel->icon ? m->sel->icw + ICONSPACING : 0), m->sel->name, 0);
-			if (m->sel->icon) drw_pic(drw, x + lrpad / 2, (bh - m->sel->ich) / 2, m->sel->icw, m->sel->ich, m->sel->icon);
-			#else
-			drw_text(drw, x, 0, w, bh, lrpad / 2, m->sel->name, 0);
-			#endif
-			if (m->sel->isfloating)
-				drw_rect(drw, x + boxs, boxs, boxw, boxw, m->sel->isfixed, 0);
-		} else {
-			drw_setscheme(drw, scheme[SchemeNorm]);
-			drw_rect(drw, x, 0, w, bh, 1, 1);
-		}
-	}
-
-	drw_map(drw, m->barwin, 0, 0, m->ww, bh);
+	(void)m;
 }
 
 void
@@ -1452,7 +1376,6 @@ getparentprocess(pid_t p)
 {
 	unsigned int v = 0;
 
-#ifdef __linux__
 	FILE *f;
 	char buf[256];
 	snprintf(buf, sizeof(buf) - 1, "/proc/%u/stat", (unsigned)p);
@@ -1462,20 +1385,6 @@ getparentprocess(pid_t p)
 
 	fscanf(f, "%*u %*s %*c %u", &v);
 	fclose(f);
-#endif /* __linux__*/
-
-#ifdef __OpenBSD__
-	int n;
-	kvm_t *kd;
-	struct kinfo_proc *kp;
-
-	kd = kvm_openfiles(NULL, NULL, NULL, KVM_NO_FILES, NULL);
-	if (!kd)
-		return 0;
-
-	kp = kvm_getprocs(kd, KERN_PROC_PID, p, sizeof(*kp), &n);
-	v = kp->p_ppid;
-#endif /* __OpenBSD__ */
 
 	return (pid_t)v;
 }
@@ -2376,12 +2285,15 @@ run(void)
 		}
 		if (!running) break;
 
-		runtime_config_reload_if_pending();
+		if (sig_reload_pending) {
+			sig_reload_pending = 0;
+			reload_config();
+		}
 
 		FD_ZERO(&rfds);
 		FD_SET(x11_fd, &rfds);
 		int maxfd = x11_fd;
-		config_fd = runtime_config_fd();
+		config_fd = inotify_fd;
 		if (config_fd >= 0) {
 			FD_SET(config_fd, &rfds);
 			if (config_fd > maxfd)
@@ -2852,7 +2764,7 @@ static void
 sigusr1_handler(int sig)
 {
 	(void)sig;
-	runtime_config_mark_reload_pending();
+	sig_reload_pending = 1;
 }
 
 static void *
@@ -3405,18 +3317,6 @@ reload_config(void)
 	}
 }
 
-static int
-runtime_config_fd(void)
-{
-	return inotify_fd;
-}
-
-static void
-runtime_config_mark_reload_pending(void)
-{
-	sig_reload_pending = 1;
-}
-
 static void
 runtime_config_poll_inotify(void)
 {
@@ -3442,28 +3342,7 @@ runtime_config_poll_inotify(void)
 		ptr += sizeof(struct inotify_event) + ie->len;
 	}
 	if (need_reload)
-		runtime_config_reload();
-}
-
-static void
-runtime_config_reload(void)
-{
-	reload_config();
-}
-
-static void
-runtime_config_reload_if_pending(void)
-{
-	if (!sig_reload_pending)
-		return;
-	sig_reload_pending = 0;
-	runtime_config_reload();
-}
-
-static void
-runtime_config_setup(void)
-{
-	setup_inotify();
+		reload_config();
 }
 
 static void
@@ -3620,8 +3499,8 @@ setup(void)
 	XSelectInput(dpy, root, wa.event_mask);
 	/* Install SIGUSR1 handler and load TOML configs before grabbing keys */
 	signal(SIGUSR1, sigusr1_handler);
-	runtime_config_setup();
-	runtime_config_reload();
+	setup_inotify();
+	reload_config();
 	grabkeys();
 	focus(NULL);
 }
@@ -4177,25 +4056,6 @@ void
 updatebars(void)
 {
 	/* The external panel creates its own windows; skip dwm bar creation. */
-	return;
-
-	Monitor *m;
-	XSetWindowAttributes wa = {
-		.override_redirect = True,
-		.background_pixmap = ParentRelative,
-		.event_mask = ButtonPressMask|ExposureMask
-	};
-	XClassHint ch = {"dwm", "dwm"};
-	for (m = mons; m; m = m->next) {
-		if (m->barwin)
-			continue;
-		m->barwin = XCreateWindow(dpy, root, m->wx, m->by, m->ww, bh, 0, DefaultDepth(dpy, screen),
-				CopyFromParent, DefaultVisual(dpy, screen),
-				CWOverrideRedirect|CWBackPixmap|CWEventMask, &wa);
-		XDefineCursor(dpy, m->barwin, cursor[CurNormal]->cursor);
-		XMapRaised(dpy, m->barwin);
-		XSetClassHint(dpy, m->barwin, &ch);
-	}
 }
 
 void
@@ -4593,7 +4453,6 @@ winpid(Window w)
 {
 	pid_t result = 0;
 
-#ifdef __linux__
 	xcb_res_client_id_spec_t spec = {0};
 	spec.client = w;
 	spec.mask = XCB_RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID;
@@ -4620,23 +4479,6 @@ winpid(Window w)
 	if (result == (pid_t)-1)
 		result = 0;
 
-#endif /* __linux__ */
-
-#ifdef __OpenBSD__
-        Atom type;
-        int format;
-        unsigned long len, bytes;
-        unsigned char *prop;
-        pid_t ret;
-
-        if (XGetWindowProperty(dpy, w, XInternAtom(dpy, "_NET_WM_PID", 0), 0, 1, False, AnyPropertyType, &type, &format, &len, &bytes, &prop) != Success || !prop)
-               return 0;
-
-        ret = *(pid_t*)prop;
-        XFree(prop);
-        result = ret;
-
-#endif /* __OpenBSD__ */
 	return result;
 }
 
@@ -4837,28 +4679,6 @@ getmontagmask(int monnum)
 	return mask ? mask : (1 << (monnum % LENGTH(tags)));
 }
 
-int
-getmonitorforselectedtag(void)
-{
-	unsigned int curtag = selmon->tagset[selmon->seltags];
-	int tagspermon, i;
-	
-	if (monitorcount <= 1 || !curtag)
-		return 0;
-		
-	tagspermon = LENGTH(tags) / monitorcount;
-	if (tagspermon == 0) tagspermon = 1;
-	
-	/* Find which tag bit is set */
-	for (i = 0; i < LENGTH(tags); i++) {
-		if (curtag & (1 << i)) {
-			return i / tagspermon >= monitorcount ? monitorcount - 1 : i / tagspermon;
-		}
-	}
-	
-	return 0;
-}
-
 /* Initialize monitor-specific tags after all monitors are created */
 void
 initmonitortags(void)
@@ -4901,10 +4721,6 @@ main(int argc, char *argv[])
 		die("dwm: cannot get xcb connection\n");
 	checkotherwm();
 	setup();
-#ifdef __OpenBSD__
-	if (pledge("stdio rpath proc exec ps", NULL) == -1)
-		die("pledge");
-#endif /* __OpenBSD__ */
 	scan();
 	runautostart();
 	run();
